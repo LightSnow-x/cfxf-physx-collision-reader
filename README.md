@@ -1,4 +1,4 @@
-# 超凡先锋 5.5 运行时碰撞数据读取器
+# 超凡先锋运行时碰撞数据读取器
 
 开源署名：LightSnow\
 Telegram：[@XiaoxuePD](https://t.me/XiaoxuePD)
@@ -14,8 +14,6 @@ Telegram：[@XiaoxuePD](https://t.me/XiaoxuePD)
 | 刚体 | 所属关卡、区域和实体，运动类型、碰撞组、触发器标志、代数、形状 GUID、姿态、偏移和缩放 |
 | 球体、胶囊、盒体 | 类型、局部姿态和尺寸。球体给半径，胶囊给半径与半高，盒体给 XYZ 半轴长 |
 | 三角网格等复杂形状 | 能跟到描述符时给出类型、资源地址和局部姿态。三角网格的顶点和索引、凸包和高度场数据还需要单独解码 |
-
-上游诊断曾在 4399 渠道的一个当前场景读到 **341 个刚体和 335 个 Shape 引用**。335 个引用包含 5 个球体、106 个盒体和 224 个三角网格。同一份资源可以被多个刚体引用，数量会随场景加载变化。
 
 ## 怎么接入
 
@@ -57,15 +55,11 @@ void inspect(cfxf::collision::MemoryReader memory,
 
 `bodyPose`、`bodyOffset` 和 `entityTransform` 保留 Messiah 原始 4×3 布局，最后三个数是平移。Shape 的局部姿态使用 `xyzw` 四元数和 `xyz` 平移。每个刚体有自己的采样时间，时间从这一轮采集开始计。
 
-## 编译和跑测试
+## 编译
 
 ```sh
 cmake -S . -B build
 cmake --build build --config Release
-cd build
-ctest -C Release --output-on-failure
 ```
 
-测试用的是内置的合成场景。打开 [tests/reader_tests.cpp](tests/reader_tests.cpp) 可以看到两个回调怎样接到读取器上。
-
-公开仓库包含读取源码、文档和合成测试。核心读取流程在 [src/collision_reader.cpp](src/collision_reader.cpp)，本版本偏移集中在 [src/offsets.cpp](src/offsets.cpp)。源码采用 [MIT 许可证](LICENSE)。
+核心读取流程在 [src/collision_reader.cpp](src/collision_reader.cpp)，本版本偏移集中在 [src/offsets.cpp](src/offsets.cpp)。源码采用 [MIT 许可证](LICENSE)。
