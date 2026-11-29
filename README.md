@@ -13,7 +13,8 @@ Telegram：[@XiaoxuePD](https://t.me/XiaoxuePD)
 | --- | --- |
 | 刚体 | 所属关卡、区域和实体，运动类型、碰撞组、触发器标志、代数、形状 GUID、姿态、偏移和缩放 |
 | 球体、胶囊、盒体 | 类型、局部姿态和尺寸。球体给半径，胶囊给半径与半高，盒体给 XYZ 半轴长 |
-| 三角网格等复杂形状 | 能跟到描述符时给出类型、资源地址和局部姿态。三角网格的顶点和索引、凸包和高度场数据还需要单独解码 |
+| 三角网格 | 完整顶点、统一为 uint32 的三角索引、原始索引宽度、标志和边界，以及每个 Shape 的缩放与旋转。同一轮采集共享只读网格数据 |
+| 凸包、高度场等形状 | 能跟到描述符时给出类型、资源地址和局部姿态，几何数据仍未解码 |
 
 ## 怎么接入
 
@@ -46,14 +47,23 @@ void inspect(cfxf::collision::MemoryReader memory,
             const char* type = shape.type ? Name(*shape.type) : "unknown";
             std::printf("%s / %s: %s (%s)\n", body.levelName.c_str(),
                         body.entityName.c_str(), type, Name(shape.status));
+            if (shape.triangleMesh) {
+                const auto& mesh = *shape.triangleMesh;
+                std::printf("mesh %zu: 顶点 %zu, 三角形 %zu\n", mesh.id,
+                            mesh.vertices.size(), mesh.indices.size() / 3);
+            }
         }
     }
 }
 ```
 
-`Capture` 返回 `Ready` 表示刚体清单通过校验。每个 Shape 都有自己的状态。比如三角网格可能已经读到了类型和局部姿态，但仍会显示 `Unsupported / GeometryDecode`。如果场景、归属或刚体代数在采集过程中改变，整次采集返回 `Changed`，结果为空。
+`Capture` 返回 `Ready` 表示刚体清单通过校验。每个 Shape 都有自己的状态，三角网格完整读出后为 `Ready / Complete`，数据在 `shape.triangleMesh`。未读出的 Shape 保留 `Unsupported`、`Unavailable` 或 `Invalid` 状态，不附带网格数据。`CaptureOptions::readTriangleMeshes` 默认开启，设为 `false` 后只保留原有元数据，三角网格显示 `Unsupported / GeometryDecode`。凸包和高度场仍为 `Unsupported`。
+
+采集数量、存储和读取字节上限可通过 `meshLimits` 调整，采集时间由 `maxMilliseconds` 限制。超过上限、取消或最终复核失败时，整次结果清空。如果场景、归属、刚体代数或已采集的网格数据在采集过程中改变，整次采集返回 `Changed`，结果为空。
 
 `bodyPose`、`bodyOffset` 和 `entityTransform` 保留 Messiah 原始 4×3 布局，最后三个数是平移。Shape 的局部姿态使用 `xyzw` 四元数和 `xyz` 平移。每个刚体有自己的采样时间，时间从这一轮采集开始计。
+
+`triangleMesh->vertices` 是未缩放的 mesh-local 顶点，`indices` 始终为 uint32，`sourceIndexBytes` 记录原始索引为 2 或 4 字节。`shape.meshScale` 保存本实例的 `scaleXyz` 与 `rotationXyzw`，不烘焙进共享顶点。缩放按 `q⁻¹ · diag(scale) · q` 应用，再接 Shape 的局部姿态；刚体姿态和 `centre` 仍独立保留。共享网格只在本轮采集中复用，不跨进程或场景缓存。
 
 ## 编译
 

@@ -22,6 +22,11 @@ struct Layout {
     Address implVtable, holderVtable, nativeVtable;
     std::size_t resourceReadyOwner, resourceImpl, implHolder, holderNative;
     std::size_t nativeGeometry, nativePose;
+
+    std::array<Address, 3> triangleMeshVtables;
+    std::size_t geometryScale, geometryRotation, geometryMesh;
+    std::size_t meshVertexCount, meshTriangleCount, meshVertices, meshIndices, meshFlags;
+    std::uint8_t meshSmallIndexFlag;
 };
 
 [[nodiscard]] const Layout& V55() noexcept;

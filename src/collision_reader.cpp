@@ -22,7 +22,10 @@ constexpr std::size_t kMaxVectorEntries = 64;
 constexpr std::size_t kMaxNameBytes = 256;
 constexpr std::uint64_t kMaxRegistryEntries = 200'000;
 constexpr unsigned kBodySampleAttempts = 3;
+constexpr std::size_t kMeshBlockBytes = 4096;
+constexpr float kMaxMeshCoordinate = 1.0e7F;
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+static_assert(sizeof(std::array<float, 3>) == 12);
 
 Address Untag(Address value) noexcept {
     return value & kAddressMask;
@@ -155,6 +158,17 @@ bool Finite(const std::array<float, N>& values) noexcept {
     return std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); });
 }
 
+struct TriangleHeader {
+    Address vtable = 0, vertices = 0, indices = 0;
+    std::uint32_t vertexCount = 0, triangleCount = 0;
+    std::uint8_t flags = 0;
+
+    bool SameAs(const TriangleHeader& other) const noexcept {
+        return vtable == other.vtable && vertices == other.vertices && indices == other.indices &&
+               vertexCount == other.vertexCount && triangleCount == other.triangleCount && flags == other.flags;
+    }
+};
+
 class Reader {
 public:
     Reader(const Source& source, const CaptureOptions& options)
@@ -188,6 +202,11 @@ private:
     struct BodyCheck { Address address; BodyIdentity identity; };
     struct ShapeGuard { Guard guard; ShapeStage stage; };
     struct ShapeCheck { std::size_t body, shape; std::vector<ShapeGuard> guards; };
+    struct MeshEntry {
+        Address address;
+        TriangleHeader header;
+        std::shared_ptr<const TriangleMesh> mesh;
+    };
 
     MemoryReader Memory() const noexcept { return source_.memory; }
     Address ImageBase() const noexcept { return snapshot_.scene.imageBase; }
@@ -549,6 +568,9 @@ private:
             {rawPose[4], rawPose[5], rawPose[6]}
         };
 
+        if (shape.type == GeometryType::TriangleMesh && options_.readTriangleMeshes)
+            return ReadTriangleMesh(std::move(shape), guards);
+
         Primitive primitive{};
         switch (*shape.type) {
             case GeometryType::Sphere: primitive.dimensionCount = 1; break;
@@ -576,7 +598,278 @@ private:
         return shape;
     }
 
+    bool MeshBytes(Address address, void* output, std::size_t size) {
+        if (!Tick()) return false;
+        auto& statistics = snapshot_.meshStatistics;
+        if (statistics.readBytes > options_.meshLimits.maxReadBytes ||
+            size > options_.meshLimits.maxReadBytes - statistics.readBytes)
+            return Stop(CaptureStatus::LimitExceeded, "mesh read byte limit exceeded", address);
+        statistics.readBytes += size;
+        return ReadBytes(Memory(), address, 0, output, size);
+    }
+
+    template <typename T>
+    bool MeshField(Address address, std::size_t offset, T& value) {
+        if (address > kAddressMask || offset > kAddressMask - address) return false;
+        return MeshBytes(address + offset, &value, sizeof(value));
+    }
+
+    bool MeshType(Address table) const noexcept {
+        const auto rva = VtableRva(table);
+        return std::find(layout_.triangleMeshVtables.begin(), layout_.triangleMeshVtables.end(), rva) !=
+               layout_.triangleMeshVtables.end();
+    }
+
+    bool ReadTriangleHeader(Address address, TriangleHeader& header) {
+        if (!MeshField(address, 0, header.vtable)) return false;
+        if (!MeshType(header.vtable))
+            return Stop(CaptureStatus::Changed, "triangle mesh type changed", address);
+        return MeshField(address, layout_.meshVertexCount, header.vertexCount) &&
+               MeshField(address, layout_.meshTriangleCount, header.triangleCount) &&
+               MeshField(address, layout_.meshVertices, header.vertices) &&
+               MeshField(address, layout_.meshIndices, header.indices) &&
+               MeshField(address, layout_.meshFlags, header.flags);
+    }
+
+    std::size_t IndexBytes(const TriangleHeader& header) const noexcept {
+        return (header.flags & layout_.meshSmallIndexFlag) != 0 ? 2 : 4;
+    }
+
+    bool ValidMeshRange(Address address, std::uint64_t bytes, std::size_t alignment) const noexcept {
+        return address >= kMinimumAddress && address <= kAddressMask && address % alignment == 0 &&
+               bytes != 0 && bytes - 1 <= kAddressMask - address &&
+               bytes <= std::numeric_limits<std::size_t>::max();
+    }
+
+    bool ValidTriangleHeader(const TriangleHeader& header) const noexcept {
+        return header.vertexCount >= 3 && header.triangleCount != 0 &&
+               ValidMeshRange(Untag(header.vertices), std::uint64_t{header.vertexCount} * 12, alignof(float)) &&
+               ValidMeshRange(Untag(header.indices), std::uint64_t{header.triangleCount} * 3 * IndexBytes(header),
+                              IndexBytes(header));
+    }
+
+    bool FitsMesh(const TriangleHeader& header) const noexcept {
+        const auto& limits = options_.meshLimits;
+        const auto& statistics = snapshot_.meshStatistics;
+        const std::uint64_t storage = std::uint64_t{header.vertexCount} * 12 +
+                                      std::uint64_t{header.triangleCount} * 3 * sizeof(std::uint32_t);
+        const std::uint64_t reads = 2 * (std::uint64_t{header.vertexCount} * 12 +
+                                        std::uint64_t{header.triangleCount} * 3 * IndexBytes(header));
+        return header.vertexCount <= limits.maxVerticesPerMesh && header.triangleCount <= limits.maxTrianglesPerMesh &&
+               meshes_.size() < limits.maxUniqueMeshes && statistics.totalVertices <= limits.maxTotalVertices &&
+               header.vertexCount <= limits.maxTotalVertices - statistics.totalVertices &&
+               statistics.totalTriangles <= limits.maxTotalTriangles &&
+               header.triangleCount <= limits.maxTotalTriangles - statistics.totalTriangles &&
+               statistics.storageBytes <= limits.maxStorageBytes && storage <= limits.maxStorageBytes - statistics.storageBytes &&
+               kMeshBlockBytes <= limits.maxStorageBytes - statistics.storageBytes - storage &&
+               statistics.readBytes <= limits.maxReadBytes && reads <= limits.maxReadBytes - statistics.readBytes;
+    }
+
+    bool MeshArray(Address address, void* destination, std::size_t size) {
+        auto* output = static_cast<std::uint8_t*>(destination);
+        for (std::size_t offset = 0; offset < size;) {
+            const auto count = std::min({size - offset, kMeshBlockBytes,
+                kMeshBlockBytes - static_cast<std::size_t>((address + offset) % kMeshBlockBytes)});
+            if (!MeshBytes(address + offset, output + offset, count)) return false;
+            offset += count;
+        }
+        return true;
+    }
+
+    bool MeshIndices(const TriangleHeader& header, std::vector<std::uint32_t>& output) {
+        const auto count = static_cast<std::size_t>(header.triangleCount) * 3;
+        output.resize(count);
+        const Address address = Untag(header.indices);
+        if (IndexBytes(header) == 4) return MeshArray(address, output.data(), count * sizeof(std::uint32_t));
+        std::array<std::uint16_t, kMeshBlockBytes / sizeof(std::uint16_t)> block{};
+        for (std::size_t offset = 0; offset < count;) {
+            const Address current = address + offset * sizeof(std::uint16_t);
+            const auto amount = std::min({count - offset, block.size(),
+                (kMeshBlockBytes - static_cast<std::size_t>(current % kMeshBlockBytes)) / sizeof(std::uint16_t)});
+            if (!MeshBytes(current, block.data(), amount * sizeof(std::uint16_t))) return false;
+            for (std::size_t i = 0; i < amount; ++i) output[offset + i] = block[i];
+            offset += amount;
+        }
+        return true;
+    }
+
+    Shape ReadTriangleMesh(Shape shape, std::vector<ShapeGuard>& guards) {
+        shape.stage = ShapeStage::MeshScale;
+        MeshScale scale{};
+        Address taggedMesh = 0;
+        const auto geometry = [&](std::size_t offset, auto& value) {
+            if (!MeshField(shape.geometry, offset, value)) return false;
+            guards.push_back({SaveGuard(shape.geometry + offset, value), ShapeStage::MeshScale});
+            return true;
+        };
+        if (!geometry(layout_.geometryScale, scale.scaleXyz) ||
+            !geometry(layout_.geometryRotation, scale.rotationXyzw) ||
+            !geometry(layout_.geometryMesh, taggedMesh)) return shape;
+        float norm = 0;
+        for (const auto value : scale.rotationXyzw) norm += value * value;
+        const Address address = Untag(taggedMesh);
+        if (!Finite(scale.scaleXyz) || !Finite(scale.rotationXyzw) || !std::isfinite(norm) ||
+            std::fabs(norm - 1.0F) > 0.003F || !ValidPointer(address) ||
+            std::any_of(scale.scaleXyz.begin(), scale.scaleXyz.end(), [](float value) {
+                return std::fabs(value) < 1.0e-6F || std::fabs(value) > 1.0e6F;
+            })) {
+            shape.status = ShapeStatus::Invalid;
+            return shape;
+        }
+        shape.meshScale = scale;
+        shape.stage = ShapeStage::MeshType;
+        Address table = 0;
+        if (!MeshField(address, 0, table)) return shape;
+        if (!MeshType(table)) {
+            shape.status = ShapeStatus::Unsupported;
+            return shape;
+        }
+
+        shape.stage = ShapeStage::MeshHeader;
+        TriangleHeader header{};
+        if (!ReadTriangleHeader(address, header)) return shape;
+        if (header.vtable != table) {
+            Stop(CaptureStatus::Changed, "triangle mesh type changed", address);
+            return shape;
+        }
+        if (!ValidTriangleHeader(header)) {
+            shape.status = ShapeStatus::Invalid;
+            return shape;
+        }
+        if (meshGeometries_.find(shape.geometry) == meshGeometries_.end()) {
+            if (meshGeometries_.size() >= options_.meshLimits.maxGeometryInstances) {
+                Stop(CaptureStatus::LimitExceeded, "mesh geometry instance limit exceeded", shape.geometry);
+                return shape;
+            }
+            meshGeometries_.insert(shape.geometry);
+        }
+        const auto known = meshIndices_.find(address);
+        if (known != meshIndices_.end()) {
+            const auto& entry = meshes_[known->second];
+            if (!entry.header.SameAs(header)) {
+                Stop(CaptureStatus::Changed, "shared triangle mesh header changed", address);
+                return shape;
+            }
+            shape.triangleMesh = entry.mesh;
+            ++snapshot_.meshStatistics.cacheHits;
+        } else {
+            if (!FitsMesh(header)) {
+                Stop(CaptureStatus::LimitExceeded, "triangle mesh limit exceeded", address);
+                return shape;
+            }
+            auto mesh = std::make_shared<TriangleMesh>();
+            mesh->id = meshes_.size();
+            mesh->source = address;
+            mesh->sourceIndexBytes = static_cast<std::uint8_t>(IndexBytes(header));
+            mesh->flags = header.flags;
+            const auto indexCount = std::uint64_t{header.triangleCount} * 3;
+            if (header.vertexCount > mesh->vertices.max_size() || indexCount > mesh->indices.max_size()) {
+                shape.status = ShapeStatus::Invalid;
+                return shape;
+            }
+            mesh->vertices.resize(header.vertexCount);
+            shape.stage = ShapeStage::MeshVertices;
+            if (!MeshArray(Untag(header.vertices), mesh->vertices.data(), mesh->vertices.size() * 12)) return shape;
+            const auto infinity = std::numeric_limits<float>::infinity();
+            mesh->bounds = {infinity, infinity, infinity, -infinity, -infinity, -infinity};
+            for (std::size_t i = 0; i < mesh->vertices.size(); ++i) {
+                if ((i & 255) == 0 && !Tick()) return shape;
+                const auto& vertex = mesh->vertices[i];
+                if (!Finite(vertex) || std::any_of(vertex.begin(), vertex.end(), [](float value) {
+                        return std::fabs(value) > kMaxMeshCoordinate;
+                    })) {
+                    shape.status = ShapeStatus::Invalid;
+                    return shape;
+                }
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    mesh->bounds[axis] = std::min(mesh->bounds[axis], vertex[axis]);
+                    mesh->bounds[axis + 3] = std::max(mesh->bounds[axis + 3], vertex[axis]);
+                }
+            }
+            shape.stage = ShapeStage::MeshIndices;
+            if (!MeshIndices(header, mesh->indices)) return shape;
+            for (std::size_t i = 0; i < mesh->indices.size(); ++i) {
+                if ((i & 1023) == 0 && !Tick()) return shape;
+                if (mesh->indices[i] >= header.vertexCount) {
+                    shape.status = ShapeStatus::Invalid;
+                    return shape;
+                }
+            }
+            shape.stage = ShapeStage::MeshRecheck;
+            TriangleHeader after{};
+            if (!ReadTriangleHeader(address, after)) return shape;
+            if (!header.SameAs(after)) {
+                Stop(CaptureStatus::Changed, "triangle mesh header changed", address);
+                return shape;
+            }
+            shape.triangleMesh = mesh;
+            meshIndices_.emplace(address, meshes_.size());
+            meshes_.push_back({address, header, std::move(mesh)});
+            auto& statistics = snapshot_.meshStatistics;
+            ++statistics.uniqueMeshes;
+            statistics.totalVertices += header.vertexCount;
+            statistics.totalTriangles += header.triangleCount;
+            statistics.storageBytes += std::uint64_t{header.vertexCount} * 12 + indexCount * sizeof(std::uint32_t);
+        }
+        shape.status = ShapeStatus::Ready;
+        shape.stage = ShapeStage::Complete;
+        return shape;
+    }
+
+    bool CompareMeshBytes(Address address, const void* expected, std::size_t size) {
+        std::array<std::uint8_t, kMeshBlockBytes> block{};
+        const auto* bytes = static_cast<const std::uint8_t*>(expected);
+        for (std::size_t offset = 0; offset < size;) {
+            const auto count = std::min({size - offset, block.size(),
+                kMeshBlockBytes - static_cast<std::size_t>((address + offset) % kMeshBlockBytes)});
+            if (!MeshBytes(address + offset, block.data(), count))
+                return result_ ? Stop(CaptureStatus::Unavailable, "triangle mesh payload recheck unavailable", address + offset) : false;
+            if (std::memcmp(block.data(), bytes + offset, count) != 0)
+                return Stop(CaptureStatus::Changed, "triangle mesh payload changed", address + offset);
+            offset += count;
+        }
+        return true;
+    }
+
+    bool CompareMeshIndices(const MeshEntry& entry) {
+        const auto& indices = entry.mesh->indices;
+        const Address address = Untag(entry.header.indices);
+        if (IndexBytes(entry.header) == 4)
+            return CompareMeshBytes(address, indices.data(), indices.size() * sizeof(std::uint32_t));
+        std::array<std::uint16_t, kMeshBlockBytes / sizeof(std::uint16_t)> block{};
+        for (std::size_t offset = 0; offset < indices.size();) {
+            const Address current = address + offset * sizeof(std::uint16_t);
+            const auto amount = std::min({indices.size() - offset, block.size(),
+                (kMeshBlockBytes - static_cast<std::size_t>(current % kMeshBlockBytes)) / sizeof(std::uint16_t)});
+            if (!MeshBytes(current, block.data(), amount * sizeof(std::uint16_t)))
+                return result_ ? Stop(CaptureStatus::Unavailable, "triangle mesh index recheck unavailable", current) : false;
+            for (std::size_t i = 0; i < amount; ++i)
+                if (block[i] != indices[offset + i])
+                    return Stop(CaptureStatus::Changed, "triangle mesh indices changed", current + i * sizeof(std::uint16_t));
+            offset += amount;
+        }
+        return true;
+    }
+
+    bool RevalidateMeshes() {
+        for (const auto& entry : meshes_) {
+            TriangleHeader before{}, after{};
+            if (!ReadTriangleHeader(entry.address, before))
+                return result_ ? Stop(CaptureStatus::Unavailable, "triangle mesh recheck unavailable", entry.address) : false;
+            if (!entry.header.SameAs(before))
+                return Stop(CaptureStatus::Changed, "triangle mesh header changed", entry.address);
+            if (!CompareMeshBytes(Untag(before.vertices), entry.mesh->vertices.data(), entry.mesh->vertices.size() * 12) ||
+                !CompareMeshIndices(entry)) return false;
+            if (!ReadTriangleHeader(entry.address, after))
+                return result_ ? Stop(CaptureStatus::Unavailable, "triangle mesh recheck unavailable", entry.address) : false;
+            if (!entry.header.SameAs(after))
+                return Stop(CaptureStatus::Changed, "triangle mesh header changed", entry.address);
+        }
+        return true;
+    }
+
     bool Revalidate() {
+        if (!RevalidateMeshes()) return false;
         for (const auto& check : bodyChecks_) {
             if (!Tick()) return false;
             BodyIdentity current{};
@@ -595,14 +888,30 @@ private:
             auto& shape = snapshot_.bodies[check.body].shapes[check.shape];
             for (const auto& field : check.guards) {
                 if (!Tick()) return false;
-                const auto checkStatus = CheckGuard(Memory(), field.guard);
+                auto checkStatus = GuardStatus::Same;
+                if (field.stage == ShapeStage::MeshScale) {
+                    std::array<std::uint8_t, 64> actual{};
+                    if (!MeshBytes(field.guard.address, actual.data(), field.guard.size)) {
+                        if (!result_) return false;
+                        checkStatus = GuardStatus::Unavailable;
+                    } else if (std::memcmp(actual.data(), field.guard.bytes.data(), field.guard.size) != 0) {
+                        checkStatus = GuardStatus::Changed;
+                    }
+                } else {
+                    checkStatus = CheckGuard(Memory(), field.guard);
+                }
                 if (checkStatus == GuardStatus::Same) continue;
+                if (shape.triangleMesh)
+                    return Stop(checkStatus == GuardStatus::Changed ? CaptureStatus::Changed : CaptureStatus::Unavailable,
+                                "triangle mesh shape owner recheck failed", field.guard.address);
                 shape.status = checkStatus == GuardStatus::Changed
                     ? ShapeStatus::Changed : ShapeStatus::Unavailable;
                 shape.stage = field.stage;
                 shape.type.reset();
                 shape.localPose.reset();
                 shape.primitive.reset();
+                shape.meshScale.reset();
+                shape.triangleMesh.reset();
                 break;
             }
         }
@@ -631,6 +940,9 @@ private:
     std::vector<NameCheck> nameChecks_;
     std::vector<BodyCheck> bodyChecks_;
     std::vector<ShapeCheck> shapeChecks_;
+    std::vector<MeshEntry> meshes_;
+    std::unordered_map<Address, std::size_t> meshIndices_;
+    std::unordered_set<Address> meshGeometries_;
 };
 
 }
@@ -691,6 +1003,12 @@ const char* Name(ShapeStage stage) noexcept {
         case ShapeStage::GeometryDecode: return "geometry-decode";
         case ShapeStage::PrimitiveDimensions: return "primitive-dimensions";
         case ShapeStage::Complete: return "complete";
+        case ShapeStage::MeshScale: return "mesh-scale";
+        case ShapeStage::MeshType: return "mesh-type";
+        case ShapeStage::MeshHeader: return "mesh-header";
+        case ShapeStage::MeshVertices: return "mesh-vertices";
+        case ShapeStage::MeshIndices: return "mesh-indices";
+        case ShapeStage::MeshRecheck: return "mesh-recheck";
     }
     return "unknown";
 }

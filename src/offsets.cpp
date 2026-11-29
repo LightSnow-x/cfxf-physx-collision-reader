@@ -49,6 +49,17 @@ const Layout& V55() noexcept {
         value.holderNative = 0x18;
         value.nativeGeometry = 0x40;
         value.nativePose = 0x1C;
+
+        value.triangleMeshVtables = {0x6B9D5D8, 0x6B9D820, 0x6B9D720};
+        value.geometryScale = 0x4;
+        value.geometryRotation = 0x10;
+        value.geometryMesh = 0x28;
+        value.meshVertexCount = 0x1C;
+        value.meshTriangleCount = 0x20;
+        value.meshVertices = 0x28;
+        value.meshIndices = 0x30;
+        value.meshFlags = 0x5C;
+        value.meshSmallIndexFlag = 0x2;
         return value;
     }();
     return layout;
